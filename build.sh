@@ -165,7 +165,8 @@ step_hyprgraphics() {
   make_static hyprgraphics
   cmake_lib hyprgraphics
   add_requires hyprgraphics libdrm pixman-1 cairo pangocairo hyprutils libjpeg \
-    libwebp libmagic libpng librsvg-2.0 libjxl libjxl_cms libjxl_threads libheif
+    libwebp libmagic libpng librsvg-2.0 libjxl libjxl_cms libjxl_threads libheif \
+    libgif
 }
 
 step_hyprcursor() {
