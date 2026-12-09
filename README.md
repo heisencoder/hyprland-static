@@ -152,6 +152,16 @@ If a new Hyprland needs more than a version bump (a new build dependency, a
 build setup change), push fixes to `deps/update`.  Once it has
 commits from anyone but the bot, the workflow leaves that PR alone.
 
+To skip an update (say, a library release with nothing but new features),
+close its pull request without merging it, as with Dependabot.  The versions
+it offered aren't offered again: each of those projects stays where it is
+until it has a newer release.  A new Hyprland release ends that for all of
+them, since it may need their newest releases.  The workflow run says what
+it skipped.  To be offered the skipped versions after all, start the
+workflow from the Actions tab with "Include skipped versions".  (The PR's
+description records its versions in a comment, `<!-- update-deps: ... -->`;
+PRs opened before that existed skip nothing.)
+
 The GitHub Actions used by the workflows are kept up to date by Dependabot
 (`.github/dependabot.yml`).  Dependabot can't do the submodules: it only
 moves them to the newest commit, not the newest release.

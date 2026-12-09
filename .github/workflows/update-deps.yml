@@ -2,12 +2,18 @@ name: Update dependencies
 
 # Daily: move the submodules in src/ to their newest upstream releases and
 # open (or refresh) a pull request for review.  CI builds and tests it.
-# Nothing is merged or released automatically.
+# Nothing is merged or released automatically.  Closing the pull request
+# without merging it skips the versions it offered.
 
 on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      include_skipped:
+        description: Include skipped versions (those of closed update PRs)
+        type: boolean
+        default: false
 
 permissions:
   contents: write       # push the update branch
@@ -36,25 +42,50 @@ jobs:
           submodules: recursive
 
       # Once someone has pushed their own commits to the update branch (say,
-      # to fix the build for a new Hyprland), stop refreshing it.
+      # to fix the build for a new Hyprland), stop refreshing it.  The PR's
+      # commits come from GitHub, not from git: this checkout has only main's
+      # newest commit, so once main has moved on, "git log main..branch"
+      # would list main's older commits too.
       - name: Check for an update PR with manual changes
         id: existing
         run: |
           pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
           echo "pr=$pr" >> "$GITHUB_OUTPUT"
           held=false
-          if [ -n "$pr" ] && git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then
-            if git log --format=%ae "origin/main..origin/$BRANCH" | grep -qvF "$BOT_EMAIL"; then
+          if [ -n "$pr" ]; then
+            authors=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" \
+              --jq '.[].commit.author.email')
+            if grep -qvF "$BOT_EMAIL" <<<"$authors"; then
               held=true
               echo "::notice::PR #$pr has manual commits; leaving it alone"
             fi
           fi
           echo "held=$held" >> "$GITHUB_OUTPUT"
 
+      # Closing an update PR without merging it skips the versions it
+      # offered (scripts/update_deps.py reads them from its description).
+      - name: List the closed update PRs
+        if: steps.existing.outputs.held != 'true' && !inputs.include_skipped
+        run: |
+          gh pr list --head "$BRANCH" --state closed --limit 100 \
+            --json number,body,mergedAt,isCrossRepository,author > "$RUNNER_TEMP/closed-prs.json"
+
       - name: Move submodules to their latest releases
         id: update
         if: steps.existing.outputs.held != 'true'
-        run: python3 -m scripts.update_deps --out "$RUNNER_TEMP/update" >> "$GITHUB_OUTPUT"
+        run: |
+          args=(--out "$RUNNER_TEMP/update")
+          if [ -f "$RUNNER_TEMP/closed-prs.json" ]; then
+            args+=(--closed-prs "$RUNNER_TEMP/closed-prs.json")
+          fi
+          python3 -m scripts.update_deps "${args[@]}" >> "$GITHUB_OUTPUT"
+
+      - name: Report skipped versions
+        if: steps.update.outputs.skipped != ''
+        env:
+          SKIPPED: ${{ steps.update.outputs.skipped }}
+        run: |
+          echo "::notice::Skipped, because their update PR was closed: $SKIPPED"
 
       - name: Open or refresh the pull request
         if: steps.update.outputs.changed == 'true'

@@ -1,6 +1,8 @@
+import json
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -86,6 +88,51 @@ def test_write_pr_files(tmp_path: Path) -> None:
         "- Hyprland: v0.56.2 -> v0.57.0",
         "- glaze: v7.9.1 -> v7.9.2",
     ]
+    # What closing the PR skips is read back from its description.
+    assert "<!-- update-deps: Hyprland=v0.57.0 glaze=v7.9.2 -->" in summary
+    assert update_deps.closed_offers([closed_pr(7, summary)]) == {
+        "Hyprland": update_deps.Skip("Hyprland", "v0.57.0", 7),
+        "glaze": update_deps.Skip("glaze", "v7.9.2", 7),
+    }
+
+
+def closed_pr(number: int, body: str, **fields: object) -> dict[str, Any]:
+    """A closed, unmerged update PR, as `gh pr list --json ...` reports it."""
+    return {
+        "number": number,
+        "body": body,
+        "mergedAt": None,
+        "isCrossRepository": False,
+        "author": {"login": update_deps.BOT_LOGIN},
+        **fields,
+    }
+
+
+def test_closed_offers_takes_the_newest_version_of_each_project() -> None:
+    prs = [
+        closed_pr(9, "<!-- update-deps: hyprutils=v0.14.5 -->"),
+        closed_pr(12, "text\n<!-- update-deps: hyprutils=v0.14.10 glaze=v9.1.0 -->\nmore"),
+        closed_pr(8, "<!-- update-deps: hyprutils=v0.14.4 -->"),
+    ]
+    assert update_deps.closed_offers(prs) == {
+        "hyprutils": update_deps.Skip("hyprutils", "v0.14.10", 12),
+        "glaze": update_deps.Skip("glaze", "v9.1.0", 12),
+    }
+
+
+@pytest.mark.parametrize(
+    "pr",
+    [
+        closed_pr(1, "<!-- update-deps: hyprutils=v1.1 -->", mergedAt="2026-12-09T03:31:46Z"),
+        closed_pr(2, "<!-- update-deps: hyprutils=v1.1 -->", isCrossRepository=True),
+        closed_pr(3, "<!-- update-deps: hyprutils=v1.1 -->", author={"login": "someone"}),
+        closed_pr(4, "Update hyprutils to v1.1"),  # opened before the marker existed
+        closed_pr(5, "<!-- update-deps: hyprutils=nightly hyprutils -->"),
+        closed_pr(6, ""),
+    ],
+)
+def test_closed_offers_ignores_prs_that_skip_nothing(pr: dict[str, Any]) -> None:
+    assert update_deps.closed_offers([pr]) == {}
 
 
 # --- End to end, with a fake superproject and local "upstream" repos ---
@@ -211,3 +258,88 @@ def test_main_removes_a_stale_release_branch(
     update_deps.main(["--out", str(tmp_path / "out")], root)
     assert gitmodules_branch(root) == ""
     assert "Hyprland: no unique release branch at" in capsys.readouterr().err
+
+
+# --- Skipping the versions of closed update PRs ---
+
+
+def closed_prs_file(tmp_path: Path, offers: str, number: int = 17) -> str:
+    path = tmp_path / "closed-prs.json"
+    path.write_text(json.dumps([closed_pr(number, f"<!-- update-deps: {offers} -->")]))
+    return str(path)
+
+
+def test_main_skips_a_version_whose_pr_was_closed(
+    tmp_path: Path, git_repo: Callable[..., GitRun], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_superproject(
+        tmp_path,
+        git_repo,
+        {"hyprutils": (["v1.0", "v1.1"], "v1.0"), "hyprlang": (["v2.0", "v2.1"], "v2.0")},
+    )
+    out = tmp_path / "out"
+    closed = closed_prs_file(tmp_path, "hyprutils=v1.1")
+    update_deps.main(["--out", str(out), "--closed-prs", closed], root)
+
+    captured = capsys.readouterr()
+    assert captured.out == "changed=true\nskipped=hyprutils v1.1 (PR #17)\n"
+    assert "hyprutils: v1.1 was skipped by closing PR #17, staying at v1.0" in captured.err
+    assert head_tag(root, "hyprutils") == "v1.0"
+    assert head_tag(root, "hyprlang") == "v2.1"
+    assert (out / "title.txt").read_text() == "Update hyprlang to v2.1\n"
+
+
+def test_main_reports_no_changes_when_everything_new_was_skipped(
+    tmp_path: Path, git_repo: Callable[..., GitRun], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_superproject(tmp_path, git_repo, {"hyprutils": (["v1.0", "v1.1"], "v1.0")})
+    closed = closed_prs_file(tmp_path, "hyprutils=v1.1")
+    update_deps.main(["--out", str(tmp_path / "out"), "--closed-prs", closed], root)
+    assert capsys.readouterr().out == "changed=false\nskipped=hyprutils v1.1 (PR #17)\n"
+    assert not (tmp_path / "out/title.txt").exists()
+
+
+def test_main_offers_a_release_newer_than_the_skipped_one(
+    tmp_path: Path, git_repo: Callable[..., GitRun], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_superproject(tmp_path, git_repo, {"hyprutils": (["v1.0", "v1.1", "v1.2"], "v1.0")})
+    closed = closed_prs_file(tmp_path, "hyprutils=v1.1")
+    update_deps.main(["--out", str(tmp_path / "out"), "--closed-prs", closed], root)
+    assert capsys.readouterr().out == "changed=true\n"
+    assert head_tag(root, "hyprutils") == "v1.2"
+
+
+def test_main_ignores_skips_of_other_projects_when_hyprland_moves(
+    tmp_path: Path, git_repo: Callable[..., GitRun], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_superproject(
+        tmp_path,
+        git_repo,
+        {
+            "Hyprland": (["v0.1.0", "v0.2.0", "v0.2.1"], "v0.1.0"),
+            "hyprutils": (["v1.0", "v1.1"], "v1.0"),
+        },
+    )
+    # The closed PR offered Hyprland v0.2.0; v0.2.1 came out since.
+    closed = closed_prs_file(tmp_path, "Hyprland=v0.2.0 hyprutils=v1.1")
+    update_deps.main(["--out", str(tmp_path / "out"), "--closed-prs", closed], root)
+    assert capsys.readouterr().out == "changed=true\n"
+    assert head_tag(root, "Hyprland") == "v0.2.1"
+    assert head_tag(root, "hyprutils") == "v1.1"
+
+
+def test_main_skips_a_hyprland_version_too(
+    tmp_path: Path, git_repo: Callable[..., GitRun], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_superproject(
+        tmp_path,
+        git_repo,
+        {"Hyprland": (["v0.1.0", "v0.2.0"], "v0.1.0"), "hyprutils": (["v1.0", "v1.1"], "v1.0")},
+    )
+    closed = closed_prs_file(tmp_path, "Hyprland=v0.2.0 hyprutils=v1.1")
+    update_deps.main(["--out", str(tmp_path / "out"), "--closed-prs", closed], root)
+    assert capsys.readouterr().out == (
+        "changed=false\nskipped=Hyprland v0.2.0 (PR #17), hyprutils v1.1 (PR #17)\n"
+    )
+    assert head_tag(root, "Hyprland") == "v0.1.0"
+    assert head_tag(root, "hyprutils") == "v1.0"
