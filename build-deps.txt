@@ -19,10 +19,12 @@ libegl1-mesa-dev
 libeis-dev
 libffi-dev
 libgbm-dev
+libgif-dev
 libgles-dev
 libglib2.0-dev
 libgtest-dev
 libheif-dev
+libheif-plugin-aomenc
 libinput-dev
 libjpeg-dev
 libjxl-dev
